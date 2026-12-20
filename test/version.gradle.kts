@@ -1,4 +1,4 @@
 // Fake version file used only by .github/workflows/self-test.yml.
 // Edit these two lines on a release/X.Y.Z test branch to exercise the workflow.
-val appVersionName = "1.0.0"
-val appVersionCode = 1
+val appVersionName = "1.1.0"
+val appVersionCode = 2
