@@ -2,3 +2,4 @@
 // Edit these two lines on a release/X.Y.Z test branch to exercise the workflow.
 val appVersionName = "1.1.0"
 val appVersionCode = 2
+// notes test
