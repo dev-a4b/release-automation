@@ -1,0 +1,38 @@
+name: Self-test release tag
+
+# Exercises release-tag.yml inside this repo with a fake version file.
+# Tags use a "test-v" prefix so they never collide with this repo's own v1 tags.
+# Clean up after testing:  git push origin --delete $(git tag -l 'test-v*')  and delete the test Releases.
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit to tag
+        required: true
+      dry-run:
+        type: boolean
+        default: true
+
+jobs:
+  tag:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+       (startsWith(github.event.pull_request.head.ref, 'release/') ||
+        startsWith(github.event.pull_request.head.ref, 'hotfix/')))
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: ./.github/workflows/release-tag.yml
+    with:
+      version-file: test/version.gradle.kts
+      version-name-regex: 'val\s+appVersionName\s*=\s*"([^"]+)"'
+      version-code-regex: 'val\s+appVersionCode\s*=\s*(\d+)'
+      tag-format: 'test-v{name}({code})'
+      app-name: Self-test
+      sha: ${{ inputs.sha || '' }}
+      dry-run: ${{ inputs.dry-run == true }}

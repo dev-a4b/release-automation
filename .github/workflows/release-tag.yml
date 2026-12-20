@@ -1,0 +1,278 @@
+name: Release tag (reusable)
+
+# Creates an annotated release tag + GitHub Release when a release/hotfix PR
+# is merged into the default branch. Called from each repo's own workflow.
+
+on:
+  workflow_call:
+    inputs:
+      version-file:
+        description: Path to the file holding the version (e.g. androidApp/build.gradle.kts)
+        type: string
+        required: true
+      version-name-regex:
+        description: Regex whose group 1 is the X.Y.Z version name
+        type: string
+        required: true
+      version-code-regex:
+        description: Regex whose group 1 is the numeric build number (optional)
+        type: string
+        default: ''
+      tag-format:
+        description: Tag template; tokens {name} and {code}
+        type: string
+        default: 'v{name}'
+      app-name:
+        description: Prefix for the Release title (defaults to the repo name)
+        type: string
+        default: ''
+      sha:
+        description: Commit to tag (manual runs); overrides the PR-derived commit
+        type: string
+        default: ''
+      check-branch-version:
+        description: Fail if a release/X.Y.Z branch name disagrees with the version file
+        type: boolean
+        default: true
+      create-release:
+        description: Also create a GitHub Release
+        type: boolean
+        default: true
+      dry-run:
+        description: Only print what would happen
+        type: boolean
+        default: false
+    outputs:
+      tag:
+        description: The computed tag name
+        value: ${{ jobs.tag.outputs.tag }}
+      created:
+        description: "'true' if a new tag was pushed"
+        value: ${{ jobs.tag.outputs.created }}
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: release-tag-${{ github.repository }}
+      cancel-in-progress: false
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      created: ${{ steps.apply.outputs.created }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ inputs.sha || github.event.pull_request.merge_commit_sha }}
+
+      - name: Resolve target commit
+        id: target
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          NOTE=""
+          if [ -n "$INPUT_SHA" ]; then
+            SHA="$(git rev-parse --verify "$INPUT_SHA^{commit}")"
+          else
+            if [ -z "$MERGE_SHA" ]; then
+              echo "::error::No merge commit on the PR event and no sha input"; exit 1
+            fi
+            # The head branch may already be deleted; the PR ref always exists.
+            git fetch --no-tags origin "refs/pull/$PR_NUM/head"
+            if [ "$(git rev-parse "$MERGE_SHA^{tree}")" = "$(git rev-parse "$HEAD_SHA^{tree}")" ]; then
+              SHA="$MERGE_SHA"
+            else
+              SHA="$HEAD_SHA"
+              NOTE="main differs from the release branch (main has commits not in the release); tagged the shipped release-branch commit $HEAD_SHA instead of $MERGE_SHA"
+              echo "::notice::$NOTE"
+            fi
+          fi
+          git checkout -q "$SHA"
+          {
+            echo "sha=$SHA"
+            echo "branch=$HEAD_REF"
+            echo "note=$NOTE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Read version
+        id: version
+        env:
+          FILE: ${{ inputs.version-file }}
+          NAME_RE: ${{ inputs.version-name-regex }}
+          CODE_RE: ${{ inputs.version-code-regex }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          path = os.environ["FILE"]
+          try:
+              text = open(path, encoding="utf-8").read()
+          except FileNotFoundError:
+              print(f"::error::Version file not found: {path}"); sys.exit(1)
+          def grab(rx):
+              if not rx:
+                  return ""
+              m = re.search(rx, text, re.M)
+              if not m:
+                  print(f"::error file={path}::Pattern not found: {rx}"); sys.exit(1)
+              return m.group(1).strip()
+          name, code = grab(os.environ["NAME_RE"]), grab(os.environ["CODE_RE"])
+          if not re.fullmatch(r"\d+\.\d+\.\d+", name):
+              print(f"::error::Version '{name}' is not X.Y.Z"); sys.exit(1)
+          if code and not code.isdigit():
+              print(f"::error::Version code '{code}' is not numeric"); sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"name={name}\ncode={code}\n")
+          print(f"version name={name} code={code or '-'}")
+          PY
+
+      - name: Validate and plan
+        id: plan
+        env:
+          SHA: ${{ steps.target.outputs.sha }}
+          BRANCH: ${{ steps.target.outputs.branch }}
+          NAME: ${{ steps.version.outputs.name }}
+          CODE: ${{ steps.version.outputs.code }}
+          FORMAT: ${{ inputs.tag-format }}
+          CHECK: ${{ inputs.check-branch-version }}
+          APP: ${{ inputs.app-name }}
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          # Branch name vs version file (only when the branch suffix is itself X.Y.Z).
+          BV="${BRANCH#*/}"
+          if [ "$CHECK" = "true" ] && [[ "$BV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$BV" != "$NAME" ]; then
+            echo "::error::Branch says $BV but version file says $NAME"; exit 1
+          fi
+          if [[ "$FORMAT" == *"{code}"* && -z "$CODE" ]]; then
+            echo "::error::tag-format uses {code} but version-code-regex is empty"; exit 1
+          fi
+
+          TAG="${FORMAT//\{name\}/$NAME}"
+          TAG="${TAG//\{code\}/$CODE}"
+          if ! git check-ref-format "refs/tags/$TAG"; then
+            echo "::error::Invalid tag name: $TAG"; exit 1
+          fi
+          PREFIX="${FORMAT%%\{*}"   # e.g. "v" or "ios-v"
+
+          STATUS=create
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            EXIST="$(git rev-list -n1 "refs/tags/$TAG")"
+            if [ "$EXIST" = "$SHA" ]; then
+              STATUS=exists
+            else
+              echo "::error::Tag $TAG already exists on $EXIST (expected $SHA)"; exit 1
+            fi
+          fi
+
+          # Same version name already tagged with a different code on another commit.
+          while IFS= read -r t; do
+            if [ -z "$t" ] || [ "$t" = "$TAG" ]; then continue; fi
+            case "$t" in
+              "${PREFIX}${NAME}" | "${PREFIX}${NAME}("* | "${PREFIX}${NAME}+"*) ;;
+              *) continue ;;
+            esac
+            if [ "$(git rev-list -n1 "refs/tags/$t")" != "$SHA" ]; then
+              echo "::error::Version $NAME is already tagged as $t on another commit"; exit 1
+            fi
+          done < <(git tag --list "${PREFIX}${NAME}*")
+
+          PREV="$(git describe --tags --abbrev=0 --match "${PREFIX}[0-9]*" --exclude "$TAG" "$SHA" 2>/dev/null || true)"
+          TITLE="${APP:-$REPO} $NAME${CODE:+ ($CODE)}"
+          echo "tag=$TAG status=$STATUS prev=${PREV:-none}"
+          {
+            echo "tag=$TAG"
+            echo "status=$STATUS"
+            echo "prev=$PREV"
+            echo "title=$TITLE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build release notes
+        if: inputs.create-release && !inputs.dry-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.target.outputs.branch }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PREV: ${{ steps.plan.outputs.prev }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          NOTE: ${{ steps.target.outputs.note }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          {
+            if [ -n "$BRANCH" ]; then
+              echo "## What's in this release"
+              gh pr list --base "$BRANCH" --state merged --limit 500 \
+                --json number,title,author \
+                --jq 'sort_by(.number) | .[] | "- \(.title) (#\(.number), \(.author.login))"'
+              echo
+              echo "Release PR: #$PR_NUM $PR_TITLE"
+            fi
+            if [ -n "$NOTE" ]; then
+              echo
+              echo "> Note: $NOTE"
+            fi
+            if [ -n "$PREV" ]; then
+              echo
+              echo "**Full changelog:** $REPO_URL/compare/$(jq -rn --arg s "$PREV" '$s|@uri')...$(jq -rn --arg s "$TAG" '$s|@uri')"
+            fi
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Create tag and release
+        id: apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.target.outputs.sha }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          STATUS: ${{ steps.plan.outputs.status }}
+          PREV: ${{ steps.plan.outputs.prev }}
+          TITLE: ${{ steps.plan.outputs.title }}
+          BRANCH: ${{ steps.target.outputs.branch }}
+          DRY: ${{ inputs.dry-run }}
+          RELEASE: ${{ inputs.create-release }}
+        run: |
+          set -euo pipefail
+          CREATED=false
+          if [ "$DRY" = "true" ]; then
+            echo "Dry run: would create $TAG on $SHA (prev: ${PREV:-none})"
+          elif [ "$STATUS" = "exists" ]; then
+            echo "Tag $TAG already on $SHA; nothing to do"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" "$SHA" -m "$TITLE"
+            git push origin "refs/tags/$TAG"
+            CREATED=true
+          fi
+
+          if [ "$DRY" != "true" ] && [ "$RELEASE" = "true" ] && ! gh release view "$TAG" >/dev/null 2>&1; then
+            if [ -n "$BRANCH" ]; then
+              gh release create "$TAG" --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md"
+            elif [ -n "$PREV" ]; then
+              gh release create "$TAG" --verify-tag --title "$TITLE" --generate-notes --notes-start-tag "$PREV"
+            else
+              gh release create "$TAG" --verify-tag --title "$TITLE" --generate-notes
+            fi
+          fi
+
+          echo "created=$CREATED" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release tag"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Tag | \`$TAG\` |"
+            echo "| Commit | \`$SHA\` |"
+            echo "| Previous tag | \`${PREV:-none}\` |"
+            echo "| Dry run | $DRY |"
+            echo "| Created | $CREATED |"
+          } >> "$GITHUB_STEP_SUMMARY"
