@@ -257,7 +257,9 @@ jobs:
           set -euo pipefail
           trap 'echo "Creating the tag or Release failed (see the run log)" >> "$RUNNER_TEMP/release-tag-error.txt"' ERR
           CREATED=false
-          if [ "$DRY" = "true" ]; then
+          if [ "$DRY" = "true" ] && [ "$STATUS" = "exists" ]; then
+            echo "Dry run: $TAG is already on $SHA; a real run would do nothing"
+          elif [ "$DRY" = "true" ]; then
             echo "Dry run: would create $TAG on $SHA (prev: ${PREV:-none})"
           elif [ "$STATUS" = "exists" ]; then
             echo "Tag $TAG already on $SHA; nothing to do"
