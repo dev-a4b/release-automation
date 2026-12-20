@@ -314,22 +314,33 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           ACTOR: ${{ github.event.pull_request.merged_by.login || github.actor }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RELEASE: ${{ inputs.create-release }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          esc() { local s="${1//&/&amp;}"; s="${s//</&lt;}"; printf '%s' "${s//>/&gt;}"; }
+          # sed, not ${var//}: Bash 5.2 treats '&' in a ${var//pat/rep} replacement as the match.
+          esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
           uri() { jq -rn --arg s "$1" '$s|@uri'; }
 
           REL_URL="$REPO_URL/releases/tag/$(uri "$TAG")"
+          # PR run: count our own notes ("- …"). Manual run: GitHub generated the notes ("* …").
           COUNT="$(grep -c '^- ' "$RUNNER_TEMP/notes.md" 2>/dev/null || true)"
+          if [ "${COUNT:-0}" -eq 0 ] && [ "$RELEASE" = "true" ]; then
+            COUNT="$(gh release view "$TAG" --json body --jq '.body' 2>/dev/null | grep -c '^\* ' || true)"
+          fi
           TEXT=":label: *$(esc "$TITLE") tagged*"
-          TEXT+=$'\n'"Tag: \`$(esc "$TAG")\`  ·  <$REL_URL|Release notes>"
+          if [ "$RELEASE" = "true" ]; then
+            TEXT+=$'\n'"Tag: \`$(esc "$TAG")\`  ·  <$REL_URL|Release notes>"
+          else
+            TEXT+=$'\n'"Tag: \`$(esc "$TAG")\`"
+          fi
           if [ -n "$PR_NUM" ]; then
             TEXT+=$'\n'"Release PR <$PR_URL|#$PR_NUM> $(esc "$PR_TITLE"), merged by $(esc "$ACTOR")"
           else
             TEXT+=$'\n'"Tagged by a manual run from $(esc "$ACTOR") on commit \`${SHA:0:9}\`"
           fi
           if [ "${COUNT:-0}" -gt 0 ]; then
-            TEXT+=$'\n'"$COUNT PRs in this release"
+            if [ "$COUNT" -eq 1 ]; then TEXT+=$'\n'"1 PR in this release"; else TEXT+=$'\n'"$COUNT PRs in this release"; fi
           fi
           if [ -n "$PREV" ]; then
             TEXT+=$'\n'"<$REPO_URL/compare/$(uri "$PREV")...$(uri "$TAG")|Changelog $(esc "$PREV") … $(esc "$TAG")>"
@@ -371,7 +382,8 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
-          esc() { local s="${1//&/&amp;}"; s="${s//</&lt;}"; printf '%s' "${s//>/&gt;}"; }
+          # sed, not ${var//}: Bash 5.2 treats '&' in a ${var//pat/rep} replacement as the match.
+          esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
           REASON="$(paste -sd ';' "$RUNNER_TEMP/release-tag-error.txt" 2>/dev/null | sed 's/;/; /g' || true)"
           TEXT=":x: *Release tag failed for $(esc "${APP:-$REPO}")*"
