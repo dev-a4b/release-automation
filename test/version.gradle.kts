@@ -3,3 +3,4 @@
 val appVersionName = "1.1.0"
 val appVersionCode = 2
 // notes test
+// Test C: branch says 1.3.0, file still says 1.1.0
