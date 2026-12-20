@@ -49,6 +49,9 @@ jobs:
       app-name: My App
       sha: ${{ inputs.sha || '' }}
       dry-run: ${{ inputs.dry-run == true }}
+      slack-channel: ${{ vars.RELEASE_SLACK_CHANNEL }}   # optional, see "Slack messages"
+    secrets:
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_RELEASE_BOT_TOKEN }}
 ```
 
 This file must be on `main` before a release PR merges. Workflows triggered by `pull_request: closed` run the copy on the base branch.
@@ -68,6 +71,31 @@ Before you rely on it, do a dry run. Go to **Actions → Release tag → Run wor
 | `check-branch-version` | no | `true` | Compare `release/X.Y.Z` with the file |
 | `create-release` | no | `true` | Also create a GitHub Release |
 | `dry-run` | no | `false` | Print the plan only; push nothing |
+| `slack-channel` | no | `''` | Slack channel ID (`C…`) or member ID (`U…`, sends a DM). Empty means no Slack messages |
+
+Secret: `SLACK_BOT_TOKEN` (optional). A Slack bot token with `chat:write`. It's needed only when `slack-channel` is set.
+
+### Slack messages
+
+When `slack-channel` is set, the workflow posts:
+
+- **When a new tag is created:** the app and version, the tag, links to the Release notes and the changelog, the release PR and who merged it, and how many PRs went in.
+- **When a run fails:** the reason (for example "Branch says 1.3.0 but version file says 1.1.0"), the PR, and a link to the run.
+
+It doesn't post for dry runs or for re-runs that find the tag already there. Slack problems show up only as warnings in the run, never as a failed run.
+
+**Setup, once per workspace:**
+
+1. Create a Slack app at api.slack.com/apps.
+2. Under **Bot Token Scopes**, add `chat:write`, then install the app.
+3. Store the **Bot User OAuth Token** (`xoxb-…`) as the GitHub secret `SLACK_RELEASE_BOT_TOKEN`. An org secret is best.
+
+**Setup, per repo:** set the Actions **variable** `RELEASE_SLACK_CHANNEL`.
+
+- For a DM to one person, use their member ID: in Slack, **Profile → ⋮ → Copy member ID**.
+- For a channel, use the channel ID (**channel details → bottom of the About tab**), then run `/invite @<bot name>` in that channel.
+
+To change where messages go, change the variable. No code change is needed.
 
 ### Version file examples
 
