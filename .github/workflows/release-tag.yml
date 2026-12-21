@@ -2,6 +2,7 @@ name: Release tag (reusable)
 
 # Creates an annotated release tag + GitHub Release when a release/hotfix PR
 # is merged into the default branch. Called from each repo's own workflow.
+# Optionally posts to Slack when a tag is created, and when a run fails.
 
 on:
   workflow_call:
@@ -42,6 +43,14 @@ on:
         description: Only print what would happen
         type: boolean
         default: false
+      slack-channel:
+        description: Slack channel ID (C…) or member ID (U…, posts as a DM). Empty = no Slack messages
+        type: string
+        default: ''
+    secrets:
+      SLACK_BOT_TOKEN:
+        description: Slack bot token (xoxb-…) with chat:write. Needed only when slack-channel is set
+        required: false
     outputs:
       tag:
         description: The computed tag name
@@ -79,15 +88,14 @@ jobs:
           PR_NUM: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          fail() { echo "::error::$1"; echo "$1" >> "$RUNNER_TEMP/release-tag-error.txt"; exit 1; }
           NOTE=""
           if [ -n "$INPUT_SHA" ]; then
-            SHA="$(git rev-parse --verify "$INPUT_SHA^{commit}")"
+            SHA="$(git rev-parse --verify "$INPUT_SHA^{commit}" 2>/dev/null)" || fail "Commit $INPUT_SHA not found"
           else
-            if [ -z "$MERGE_SHA" ]; then
-              echo "::error::No merge commit on the PR event and no sha input"; exit 1
-            fi
+            [ -n "$MERGE_SHA" ] || fail "No merge commit on the PR event and no sha input"
             # The head branch may already be deleted; the PR ref always exists.
-            git fetch --no-tags origin "refs/pull/$PR_NUM/head"
+            git fetch --no-tags origin "refs/pull/$PR_NUM/head" || fail "Could not fetch the head of PR #$PR_NUM"
             if [ "$(git rev-parse "$MERGE_SHA^{tree}")" = "$(git rev-parse "$HEAD_SHA^{tree}")" ]; then
               SHA="$MERGE_SHA"
             else
@@ -113,22 +121,27 @@ jobs:
           python3 - <<'PY'
           import os, re, sys
           path = os.environ["FILE"]
+          def fail(msg, annotation=""):
+              print(f"::error{annotation}::{msg}")
+              with open(os.path.join(os.environ["RUNNER_TEMP"], "release-tag-error.txt"), "a") as f:
+                  f.write(msg + "\n")
+              sys.exit(1)
           try:
               text = open(path, encoding="utf-8").read()
           except FileNotFoundError:
-              print(f"::error::Version file not found: {path}"); sys.exit(1)
+              fail(f"Version file not found: {path}")
           def grab(rx):
               if not rx:
                   return ""
               m = re.search(rx, text, re.M)
               if not m:
-                  print(f"::error file={path}::Pattern not found: {rx}"); sys.exit(1)
+                  fail(f"Pattern not found in {path}: {rx}", f" file={path}")
               return m.group(1).strip()
           name, code = grab(os.environ["NAME_RE"]), grab(os.environ["CODE_RE"])
           if not re.fullmatch(r"\d+\.\d+\.\d+", name):
-              print(f"::error::Version '{name}' is not X.Y.Z"); sys.exit(1)
+              fail(f"Version '{name}' in {path} is not X.Y.Z")
           if code and not code.isdigit():
-              print(f"::error::Version code '{code}' is not numeric"); sys.exit(1)
+              fail(f"Version code '{code}' in {path} is not numeric")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"name={name}\ncode={code}\n")
           print(f"version name={name} code={code or '-'}")
@@ -147,20 +160,19 @@ jobs:
           REPO: ${{ github.event.repository.name }}
         run: |
           set -euo pipefail
+          fail() { echo "::error::$1"; echo "$1" >> "$RUNNER_TEMP/release-tag-error.txt"; exit 1; }
           # Branch name vs version file (only when the branch suffix is itself X.Y.Z).
           BV="${BRANCH#*/}"
           if [ "$CHECK" = "true" ] && [[ "$BV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$BV" != "$NAME" ]; then
-            echo "::error::Branch says $BV but version file says $NAME"; exit 1
+            fail "Branch says $BV but version file says $NAME"
           fi
           if [[ "$FORMAT" == *"{code}"* && -z "$CODE" ]]; then
-            echo "::error::tag-format uses {code} but version-code-regex is empty"; exit 1
+            fail "tag-format uses {code} but version-code-regex is empty"
           fi
 
           TAG="${FORMAT//\{name\}/$NAME}"
           TAG="${TAG//\{code\}/$CODE}"
-          if ! git check-ref-format "refs/tags/$TAG"; then
-            echo "::error::Invalid tag name: $TAG"; exit 1
-          fi
+          git check-ref-format "refs/tags/$TAG" || fail "Invalid tag name: $TAG"
           PREFIX="${FORMAT%%\{*}"   # e.g. "v" or "ios-v"
 
           STATUS=create
@@ -169,7 +181,7 @@ jobs:
             if [ "$EXIST" = "$SHA" ]; then
               STATUS=exists
             else
-              echo "::error::Tag $TAG already exists on $EXIST (expected $SHA)"; exit 1
+              fail "Tag $TAG already exists on ${EXIST:0:9} (expected ${SHA:0:9})"
             fi
           fi
 
@@ -181,7 +193,7 @@ jobs:
               *) continue ;;
             esac
             if [ "$(git rev-list -n1 "refs/tags/$t")" != "$SHA" ]; then
-              echo "::error::Version $NAME is already tagged as $t on another commit"; exit 1
+              fail "Version $NAME is already tagged as $t on another commit"
             fi
           done < <(git tag --list "${PREFIX}${NAME}*")
 
@@ -208,6 +220,7 @@ jobs:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           set -euo pipefail
+          trap 'echo "Building release notes failed (see the run log)" >> "$RUNNER_TEMP/release-tag-error.txt"' ERR
           {
             if [ -n "$BRANCH" ]; then
               echo "## What's in this release"
@@ -242,8 +255,11 @@ jobs:
           RELEASE: ${{ inputs.create-release }}
         run: |
           set -euo pipefail
+          trap 'echo "Creating the tag or Release failed (see the run log)" >> "$RUNNER_TEMP/release-tag-error.txt"' ERR
           CREATED=false
-          if [ "$DRY" = "true" ]; then
+          if [ "$DRY" = "true" ] && [ "$STATUS" = "exists" ]; then
+            echo "Dry run: $TAG is already on $SHA; a real run would do nothing"
+          elif [ "$DRY" = "true" ]; then
             echo "Dry run: would create $TAG on $SHA (prev: ${PREV:-none})"
           elif [ "$STATUS" = "exists" ]; then
             echo "Tag $TAG already on $SHA; nothing to do"
@@ -253,6 +269,8 @@ jobs:
             git tag -a "$TAG" "$SHA" -m "$TITLE"
             git push origin "refs/tags/$TAG"
             CREATED=true
+            # Record it now, so a failure creating the Release below still reports the tag.
+            echo "created=true" >> "$GITHUB_OUTPUT"
           fi
 
           if [ "$DRY" != "true" ] && [ "$RELEASE" = "true" ] && ! gh release view "$TAG" >/dev/null 2>&1; then
@@ -265,7 +283,7 @@ jobs:
             fi
           fi
 
-          echo "created=$CREATED" >> "$GITHUB_OUTPUT"
+          if [ "$CREATED" = "false" ]; then echo "created=false" >> "$GITHUB_OUTPUT"; fi
           {
             echo "### Release tag"
             echo "| | |"
@@ -276,3 +294,122 @@ jobs:
             echo "| Dry run | $DRY |"
             echo "| Created | $CREATED |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- Slack -------------------------------------------------------------
+      # Both steps are best-effort: a Slack problem is a warning, never a failed run.
+
+      - name: Notify Slack (tag created)
+        if: steps.apply.outputs.created == 'true' && inputs.slack-channel != ''
+        continue-on-error: true
+        env:
+          SLACK_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          CHANNEL: ${{ inputs.slack-channel }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          TITLE: ${{ steps.plan.outputs.title }}
+          PREV: ${{ steps.plan.outputs.prev }}
+          SHA: ${{ steps.target.outputs.sha }}
+          NOTE: ${{ steps.target.outputs.note }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          ACTOR: ${{ github.event.pull_request.merged_by.login || github.actor }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RELEASE: ${{ inputs.create-release }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          # sed, not ${var//}: Bash 5.2 treats '&' in a ${var//pat/rep} replacement as the match.
+          esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+          uri() { jq -rn --arg s "$1" '$s|@uri'; }
+
+          REL_URL="$REPO_URL/releases/tag/$(uri "$TAG")"
+          # PR run: count our own notes ("- …"). Manual run: GitHub generated the notes; count
+          # distinct PR links, since "New Contributors" bullets repeat a PR already listed.
+          COUNT="$(grep -c '^- ' "$RUNNER_TEMP/notes.md" 2>/dev/null || true)"
+          if [ "${COUNT:-0}" -eq 0 ] && [ "$RELEASE" = "true" ]; then
+            COUNT="$(gh release view "$TAG" --json body --jq '.body' 2>/dev/null \
+              | grep -oE '/pull/[0-9]+' | sort -u | wc -l | tr -d ' ' || true)"
+          fi
+          TEXT=":label: *$(esc "$TITLE") tagged*"
+          if [ "$RELEASE" = "true" ]; then
+            TEXT+=$'\n'"Tag: \`$(esc "$TAG")\`  ·  <$REL_URL|Release notes>"
+          else
+            TEXT+=$'\n'"Tag: \`$(esc "$TAG")\`"
+          fi
+          if [ -n "$PR_NUM" ]; then
+            TEXT+=$'\n'"Release PR <$PR_URL|#$PR_NUM> $(esc "$PR_TITLE"), merged by $(esc "$ACTOR")"
+          else
+            TEXT+=$'\n'"Tagged by a manual run from $(esc "$ACTOR") on commit \`${SHA:0:9}\`"
+          fi
+          if [ "${COUNT:-0}" -gt 0 ]; then
+            if [ "$COUNT" -eq 1 ]; then TEXT+=$'\n'"1 PR in this release"; else TEXT+=$'\n'"$COUNT PRs in this release"; fi
+          fi
+          if [ -n "$PREV" ]; then
+            TEXT+=$'\n'"<$REPO_URL/compare/$(uri "$PREV")...$(uri "$TAG")|Changelog $(esc "$PREV") … $(esc "$TAG")>"
+          fi
+          if [ -n "$NOTE" ]; then
+            TEXT+=$'\n'":warning: $(esc "$NOTE")"
+          fi
+
+          if [ -z "$SLACK_TOKEN" ]; then
+            echo "::warning::slack-channel is set but the SLACK_BOT_TOKEN secret was not passed; skipping Slack"
+            exit 0
+          fi
+          PAYLOAD="$(jq -n --arg channel "$CHANNEL" --arg text "$TEXT" \
+            '{channel: $channel, text: $text, unfurl_links: false, unfurl_media: false}')"
+          RESP="$(curl -sS --max-time 20 -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_TOKEN" \
+            -H 'Content-Type: application/json; charset=utf-8' \
+            --data "$PAYLOAD")" || { echo "::warning::Could not reach Slack"; exit 0; }
+          if [ "$(jq -r '.ok' <<<"$RESP" 2>/dev/null)" = "true" ]; then
+            echo "Posted to Slack"
+          else
+            echo "::warning::Slack rejected the message: $(jq -r '.error // "unknown error"' <<<"$RESP" 2>/dev/null || echo "non-JSON reply")"
+          fi
+
+      - name: Notify Slack (failure)
+        if: failure() && inputs.slack-channel != '' && !inputs.dry-run
+        continue-on-error: true
+        env:
+          SLACK_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          CHANNEL: ${{ inputs.slack-channel }}
+          APP: ${{ inputs.app-name }}
+          REPO: ${{ github.event.repository.name }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          CREATED: ${{ steps.apply.outputs.created }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # sed, not ${var//}: Bash 5.2 treats '&' in a ${var//pat/rep} replacement as the match.
+          esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+          REASON="$(paste -sd ';' "$RUNNER_TEMP/release-tag-error.txt" 2>/dev/null | sed 's/;/; /g' || true)"
+          TEXT=":x: *Release tag failed for $(esc "${APP:-$REPO}")*"
+          if [ -n "$PR_NUM" ]; then
+            TEXT+=$'\n'"Release PR <$PR_URL|#$PR_NUM> $(esc "$PR_TITLE") (branch \`$(esc "$BRANCH")\`)"
+          fi
+          TEXT+=$'\n'"Reason: $(esc "${REASON:-unexpected error, see the run log}")"
+          if [ "$CREATED" = "true" ]; then
+            TEXT+=$'\n'"The tag \`$(esc "$TAG")\` was pushed, but a later step failed."
+          fi
+          TEXT+=$'\n'"<$RUN_URL|Open the run>  ·  fix the cause, then re-run it or start *Run workflow* with the release commit SHA"
+
+          if [ -z "$SLACK_TOKEN" ]; then
+            echo "::warning::slack-channel is set but the SLACK_BOT_TOKEN secret was not passed; skipping Slack"
+            exit 0
+          fi
+          PAYLOAD="$(jq -n --arg channel "$CHANNEL" --arg text "$TEXT" \
+            '{channel: $channel, text: $text, unfurl_links: false, unfurl_media: false}')"
+          RESP="$(curl -sS --max-time 20 -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_TOKEN" \
+            -H 'Content-Type: application/json; charset=utf-8' \
+            --data "$PAYLOAD")" || { echo "::warning::Could not reach Slack"; exit 0; }
+          if [ "$(jq -r '.ok' <<<"$RESP" 2>/dev/null)" = "true" ]; then
+            echo "Posted failure to Slack"
+          else
+            echo "::warning::Slack rejected the message: $(jq -r '.error // "unknown error"' <<<"$RESP" 2>/dev/null || echo "non-JSON reply")"
+          fi

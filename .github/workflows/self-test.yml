@@ -36,3 +36,7 @@ jobs:
       app-name: Self-test
       sha: ${{ inputs.sha || '' }}
       dry-run: ${{ inputs.dry-run == true }}
+      # Set in Settings → Secrets and variables → Actions → Variables. Empty = no Slack.
+      slack-channel: ${{ vars.RELEASE_SLACK_CHANNEL }}
+    secrets:
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_RELEASE_BOT_TOKEN }}
