@@ -323,10 +323,12 @@ jobs:
           uri() { jq -rn --arg s "$1" '$s|@uri'; }
 
           REL_URL="$REPO_URL/releases/tag/$(uri "$TAG")"
-          # PR run: count our own notes ("- …"). Manual run: GitHub generated the notes ("* …").
+          # PR run: count our own notes ("- …"). Manual run: GitHub generated the notes; count
+          # distinct PR links, since "New Contributors" bullets repeat a PR already listed.
           COUNT="$(grep -c '^- ' "$RUNNER_TEMP/notes.md" 2>/dev/null || true)"
           if [ "${COUNT:-0}" -eq 0 ] && [ "$RELEASE" = "true" ]; then
-            COUNT="$(gh release view "$TAG" --json body --jq '.body' 2>/dev/null | grep -c '^\* ' || true)"
+            COUNT="$(gh release view "$TAG" --json body --jq '.body' 2>/dev/null \
+              | grep -oE '/pull/[0-9]+' | sort -u | wc -l | tr -d ' ' || true)"
           fi
           TEXT=":label: *$(esc "$TITLE") tagged*"
           if [ "$RELEASE" = "true" ]; then
